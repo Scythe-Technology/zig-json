@@ -207,15 +207,15 @@ pub const Value = union(enum) {
             .object => |obj| if (@TypeOf(index) != usize and @TypeOf(index) != comptime_int) {
                 if (obj.getEntry(index)) |entry| {
                     entry.value_ptr.deinit(allocator);
-                    _ = try obj.fetchPut(allocator, index, value);
+                    entry.value_ptr.* = value;
                 } else {
                     const key_copy = try allocator.dupe(u8, index);
                     errdefer allocator.free(key_copy);
-                    _ = try obj.fetchPut(allocator, key_copy, value);
+                    try obj.putNoClobber(allocator, key_copy, value);
                 }
             } else @panic("Invalid key type"),
             .array => |arr| if (@TypeOf(index) == usize or @TypeOf(index) == comptime_int) {
-                if (arr.items.len < index) return error.OutOfBounds;
+                if (index >= arr.items.len) return error.OutOfBounds;
                 var old = arr.items[index];
                 arr.items[index] = value;
                 old.deinit(allocator);
@@ -231,11 +231,11 @@ pub const Value = union(enum) {
             .object => |obj| if (@TypeOf(index) != usize and @TypeOf(index) != comptime_int) {
                 if (obj.getEntry(index)) |entry| {
                     entry.value_ptr.deinit(allocator);
-                    _ = try obj.fetchPut(allocator, index, value);
+                    entry.value_ptr.* = value;
                 } else {
                     const key_copy = try allocator.dupe(u8, index);
                     errdefer allocator.free(key_copy);
-                    _ = try obj.fetchPut(allocator, key_copy, value);
+                    try obj.putNoClobber(allocator, key_copy, value);
                 }
                 return value;
             } else @panic("Invalid key type"),
@@ -376,10 +376,7 @@ pub const Value = union(enum) {
     /// Serialize the JSON value to a writer
     pub fn serialize(self: Value, writer: *std.Io.Writer, indent: JsonIndent, depth: usize) anyerror!void {
         switch (self) {
-            .integer => |i| {
-                if (depth > 0) try serializerWriteIndent(writer, indent, depth);
-                try writer.print("{d}", .{i});
-            },
+            .integer => |i| try writer.print("{d}", .{i}),
             .float => |f| try writer.print("{d}", .{f}),
             .string, .static_string => |s| try escapeString(writer, s),
             .boolean => |b| try writer.print("{any}", .{b}),
@@ -394,7 +391,8 @@ pub const Value = union(enum) {
                     const key = entry.key_ptr.*;
                     const value = entry.value_ptr.*;
                     try serializerWriteIndent(writer, indent, depth + 1);
-                    try writer.print("\"{s}\": ", .{key});
+                    try escapeString(writer, key);
+                    try writer.writeAll(": ");
                     try value.serialize(writer, indent, depth + 1);
                     i += 1;
                     if (i < size) try writer.writeAll(",");
@@ -451,15 +449,21 @@ var JSON_POSITIVE_NAN: Value = .{ .float = std.math.nan(f64) };
 /// "Constant" for JSON negative NaN
 var JSON_NEGATIVE_NAN: Value = .{ .float = -std.math.nan(f64) };
 
-/// Parse a JSON5 string using the provided allocator
+/// Parse a JSON string using the provided allocator
 pub fn parse(allocator: Allocator, jsonString: []const u8) !JsonRoot {
-    _, const value = try parseValue(allocator, jsonString, CONFIG_RFC8259);
+    const pos, const value = try parseValue(allocator, jsonString, CONFIG_RFC8259);
+    errdefer value.deinit(allocator);
+    const trailing = try trimLeftWhitespace(jsonString[pos..], CONFIG_RFC8259);
+    if (pos + trailing < jsonString.len) return error.UnexpectedTokenError;
     return .{ .value = value };
 }
 
 /// Parse a JSON5 string using the provided allocator
 pub fn parseJson5(allocator: Allocator, jsonString: []const u8) !JsonRoot {
-    _, const value = try parseValue(allocator, jsonString, CONFIG_JSON5);
+    const pos, const value = try parseValue(allocator, jsonString, CONFIG_JSON5);
+    errdefer value.deinit(allocator);
+    const trailing = try trimLeftWhitespace(jsonString[pos..], CONFIG_JSON5);
+    if (pos + trailing < jsonString.len) return error.UnexpectedTokenError;
     return .{ .value = value };
 }
 
@@ -468,6 +472,7 @@ pub fn parseJson5(allocator: Allocator, jsonString: []const u8) !JsonRoot {
 fn parseValue(allocator: Allocator, buffer: []const u8, comptime config: ParserConfig) ParseErrors!struct { usize, Value } {
     if (buffer.len == 0) return error.ParseValueError;
     var pos: usize = try trimLeftWhitespace(buffer, config);
+    if (pos >= buffer.len) return error.ParseValueError;
     const char = buffer[pos];
     const result = result: {
         switch (char) {
@@ -558,12 +563,20 @@ fn parseObject(allocator: Allocator, buffer: []const u8, comptime config: Parser
             break;
         }
         // Skip comments
-        if (isComment(buffer[pos..])) {
+        if (config.parserType == ParserType.json5 and isComment(buffer[pos..])) {
             pos += try skipComment(buffer[pos..]);
             continue;
         }
-        if (char == TOKEN_COMMA or isInsignificantWhitespace(char, config)) {
-            wasLastComma = char == TOKEN_COMMA or wasLastComma;
+        const ws_len = whitespaceLen(buffer[pos..], config);
+        if (ws_len > 0) {
+            pos += ws_len;
+            continue;
+        }
+        if (char == TOKEN_COMMA) {
+            if (json_object.count() == 0 or wasLastComma) {
+                return error.UnexpectedTokenError;
+            }
+            wasLastComma = true;
             pos += 1;
             continue;
         }
@@ -596,17 +609,26 @@ fn parseObject(allocator: Allocator, buffer: []const u8, comptime config: Parser
 
         pos += try expect(buffer[pos..], config, TOKEN_COLON);
 
-        const key_string = try allocator.dupe(u8, key.asString());
-        errdefer allocator.free(key_string);
-
         const read_pos, const value = try parseValue(allocator, buffer[pos..], config);
         errdefer value.deinit(allocator);
         pos += read_pos;
-        try json_object.put(allocator, key_string, value);
+
+        if (json_object.getEntry(key.asString())) |entry| {
+            entry.value_ptr.deinit(allocator);
+            entry.value_ptr.* = value;
+        } else {
+            const key_string = try allocator.dupe(u8, key.asString());
+            errdefer allocator.free(key_string);
+            try json_object.putNoClobber(allocator, key_string, value);
+        }
     }
 
     if (!closed) {
         debug("Unexpected end of object; expected '}'", .{});
+        return error.UnexpectedTokenError;
+    }
+
+    if (wasLastComma and config.parserType != ParserType.json5) {
         return error.UnexpectedTokenError;
     }
 
@@ -629,19 +651,37 @@ fn parseArray(allocator: Allocator, buffer: []const u8, comptime config: ParserC
 
     // Flag to indicate if we've already seen a comma
     var wasLastComma = false;
+    var closed = false;
     var pos: usize = try expect(buffer, config, TOKEN_BRACKET_OPEN);
-    while (pos < buffer.len and buffer[pos] != TOKEN_BRACKET_CLOSE) {
+    while (pos < buffer.len) {
+        if (buffer[pos] == TOKEN_BRACKET_CLOSE) {
+            closed = true;
+            break;
+        }
         // Skip comments
-        if (isComment(buffer[pos..])) {
+        if (config.parserType == ParserType.json5 and isComment(buffer[pos..])) {
             pos += try skipComment(buffer[pos..]);
             continue;
         }
 
-        // Skip commas and insignificant whitespaces
-        if (buffer[pos] == TOKEN_COMMA or isInsignificantWhitespace(buffer[pos], config)) {
-            wasLastComma = buffer[pos] == TOKEN_COMMA or wasLastComma;
+        // Skip insignificant whitespaces
+        const ws_len = whitespaceLen(buffer[pos..], config);
+        if (ws_len > 0) {
+            pos += ws_len;
+            continue;
+        }
+        if (buffer[pos] == TOKEN_COMMA) {
+            if (json_array.items.len == 0 or wasLastComma) {
+                return error.UnexpectedTokenError;
+            }
+            wasLastComma = true;
             pos += 1;
             continue;
+        }
+
+        if (json_array.items.len > 0 and !wasLastComma) {
+            debug("Unexpected token; expected ',' but found a '{c}' instead", .{buffer[pos]});
+            return error.UnexpectedTokenError;
         }
 
         wasLastComma = false;
@@ -649,6 +689,11 @@ fn parseArray(allocator: Allocator, buffer: []const u8, comptime config: ParserC
         errdefer value.deinit(allocator);
         pos += read_pos;
         try json_array.append(allocator, value);
+    }
+
+    if (!closed) {
+        debug("Unexpected end of array; expected ']'", .{});
+        return error.UnexpectedTokenError;
     }
 
     if (wasLastComma and config.parserType != ParserType.json5) return error.UnexpectedTokenError;
@@ -741,6 +786,7 @@ fn parseStringWithTerminal(allocator: Allocator, buffer: []const u8, comptime co
                     'r' => try characters.append(allocator, 13),
                     '"' => try characters.append(allocator, '"'),
                     '\'' => try characters.append(allocator, '\''),
+                    '/' => try characters.append(allocator, '/'),
                     '\\' => try characters.append(allocator, '\\'),
                     else => return error.ParseStringError,
                 }
@@ -818,11 +864,15 @@ fn parseNumber(allocator: Allocator, buffer: []const u8, comptime config: Parser
             pos += 1;
             if (pos < buffer.len) {
                 switch (buffer[pos]) {
-                    TOKEN_ZERO => {
-                        debug("Invalid number; number cannot start with multiple zeroes", .{});
+                    '0'...'9' => {
+                        debug("Invalid number; leading zero cannot be followed by a digit", .{});
                         return error.ParseNumberError;
                     },
-                    'x' => {
+                    'x', 'X' => {
+                        if (comptime config.parserType != .json5) {
+                            debug("Invalid number; RFC8259 doesn't support hex numbers", .{});
+                            return error.ParseNumberError;
+                        }
                         encodingType = NumberEncoding.hex;
                         try numberList.append(allocator, 'x');
                         pos += 1;
@@ -882,16 +932,22 @@ fn parseNumber(allocator: Allocator, buffer: []const u8, comptime config: Parser
         encodingType = NumberEncoding.float;
         try numberList.append(allocator, buffer[pos]);
         pos += 1;
-        if (!isNumberOrPlusOrMinus(buffer[pos])) {
+        if (pos >= buffer.len or !isNumberOrPlusOrMinus(buffer[pos])) {
             return error.ParseNumberError;
         }
         // Handle preceeding +/-
-        try numberList.append(allocator, buffer[pos]);
-        pos += 1;
+        if (isPlusOrMinus(buffer[pos])) {
+            try numberList.append(allocator, buffer[pos]);
+            pos += 1;
+        }
+        const expDigitsStart = pos;
         // Handle the exponent value
         while (pos < buffer.len and isNumber(buffer[pos])) {
             try numberList.append(allocator, buffer[pos]);
             pos += 1;
+        }
+        if (pos == expDigitsStart) {
+            return error.ParseNumberError;
         }
     }
 
@@ -902,7 +958,9 @@ fn parseNumber(allocator: Allocator, buffer: []const u8, comptime config: Parser
         NumberEncoding.float => return .{ pos, .{ .float = try std.fmt.parseFloat(f64, numberList.items) } },
         // parseInt doesn't support 0x so we have to skip it and manually apply the sign
         NumberEncoding.hex => {
-            return .{ pos, .{ .integer = polarity * try std.fmt.parseInt(i64, numberList.items[startingDigitAt + 2 .. numberList.items.len], 16) } };
+            const hex_digits = numberList.items[startingDigitAt + 2 ..];
+            if (hex_digits.len == 0) return error.ParseNumberError;
+            return .{ pos, .{ .integer = polarity * try std.fmt.parseInt(i64, hex_digits, 16) } };
         },
         else => return error.ParseNumberError,
     }
@@ -965,6 +1023,10 @@ fn expect(buffer: []const u8, comptime config: ParserConfig, token: u8) ParseErr
 /// whitespace, or returns UnexpectedTokenError.
 fn expectUpTo(buffer: []const u8, comptime config: ParserConfig, token: u8) ParseErrors!usize {
     const pos = try trimLeftWhitespace(buffer, config);
+    if (pos >= buffer.len) {
+        debug("Expected {c} found EOF", .{token});
+        return error.UnexpectedTokenError;
+    }
     if (buffer[pos] != token) {
         debug("Expected {c} found {c}", .{ token, buffer[pos] });
         return error.UnexpectedTokenError;
@@ -975,19 +1037,19 @@ fn expectUpTo(buffer: []const u8, comptime config: ParserConfig, token: u8) Pars
 /// Returns the index in the string with the next, significant character
 /// starting from the beginning.
 fn trimLeftWhitespace(buffer: []const u8, comptime config: ParserConfig) ParseErrors!usize {
-    // Skip any whitespace
-    const pos = pos: {
-        for (buffer, 0..) |c, p| if (!isInsignificantWhitespace(c, config)) break :pos p;
-        break :pos buffer.len;
-    };
-
-    // Skip any comments
-    const new_buffer = buffer[pos..];
-    if (config.parserType == ParserType.json5 and isComment(new_buffer)) {
-        const new_pos = try skipComment(new_buffer);
-        return pos + new_pos;
+    var pos: usize = 0;
+    while (pos < buffer.len) {
+        const ws_len = whitespaceLen(buffer[pos..], config);
+        if (ws_len > 0) {
+            pos += ws_len;
+            continue;
+        }
+        if (config.parserType == ParserType.json5 and isComment(buffer[pos..])) {
+            pos += try skipComment(buffer[pos..]);
+            continue;
+        }
+        break;
     }
-
     return pos;
 }
 
@@ -997,22 +1059,25 @@ fn skipComment(buffer: []const u8) ParseErrors!usize {
     const tokens = buffer[0..2];
     switch (tokens[1]) {
         TOKEN_SOLIDUS => {
-            const pos = pos: {
-                for (buffer, 0..) |c, p| if (c == TOKEN_NEW_LINE) break :pos p;
-                break :pos buffer.len;
-            };
-            return pos + 1;
+            var p: usize = 2;
+            while (p < buffer.len) : (p += 1) {
+                if (buffer[p] == TOKEN_NEW_LINE or buffer[p] == TOKEN_CARRIAGE_RETURN) {
+                    return p + 1;
+                }
+                if (buffer[p] == 0xE2 and p + 2 < buffer.len and buffer[p + 1] == 0x80 and (buffer[p + 2] == 0xA8 or buffer[p + 2] == 0xA9)) {
+                    return p + 3;
+                }
+            }
+            return buffer.len;
         },
         TOKEN_ASTERISK => {
-            const pos = pos: {
-                for (buffer, 0..) |c, p| {
-                    if (p + 1 >= buffer.len) return error.ParseCommentError;
-                    if (c == TOKEN_ASTERISK and buffer[p + 1] == TOKEN_SOLIDUS) break :pos p;
+            var p: usize = 2;
+            while (p + 1 < buffer.len) : (p += 1) {
+                if (buffer[p] == TOKEN_ASTERISK and buffer[p + 1] == TOKEN_SOLIDUS) {
+                    return p + 2;
                 }
-                break :pos buffer.len;
-            };
-            if (pos + 2 >= buffer.len) return error.ParseCommentError;
-            return pos + 2;
+            }
+            return error.ParseCommentError;
         },
         else => unreachable, // isComment checks for this
     }
@@ -1028,22 +1093,40 @@ fn isComment(buffer: []const u8) bool {
     }
 }
 
-/// Returns true if a character matches the RFC8259 grammar specificiation for
-/// insignificant whitespace.
-fn isInsignificantWhitespace(char: u8, comptime config: ParserConfig) bool {
+/// Returns the byte length of the insignificant whitespace character at the start
+/// of `buffer`, or 0 if `buffer` does not start with insignificant whitespace.
+fn whitespaceLen(buffer: []const u8, comptime config: ParserConfig) usize {
+    if (buffer.len == 0) return 0;
+    const char = buffer[0];
     if (config.parserType == ParserType.rfc8259) {
-        switch (char) {
-            TOKEN_HORIZONTAL_TAB, TOKEN_NEW_LINE, TOKEN_CARRIAGE_RETURN, TOKEN_SPACE => return true,
-            else => return false,
-        }
+        return switch (char) {
+            TOKEN_HORIZONTAL_TAB, TOKEN_NEW_LINE, TOKEN_CARRIAGE_RETURN, TOKEN_SPACE => 1,
+            else => 0,
+        };
     }
 
-    switch (@as(u16, @intCast(char))) {
-        TOKEN_HORIZONTAL_TAB, TOKEN_NEW_LINE, TOKEN_VERTICAL_TAB, TOKEN_FORM_FEED, TOKEN_CARRIAGE_RETURN, TOKEN_SPACE, TOKEN_NON_BREAKING_SPACE, TOKEN_LINE_SEPARATOR, TOKEN_PARAGRAPH_SEPARATOR, TOKEN_BOM => return true,
-        else => return false,
+    switch (char) {
+        TOKEN_HORIZONTAL_TAB, TOKEN_NEW_LINE, TOKEN_VERTICAL_TAB, TOKEN_FORM_FEED, TOKEN_CARRIAGE_RETURN, TOKEN_SPACE => return 1,
+        else => {},
     }
 
-    // TODO: Space Separator Unicode category
+    if (char < 0x80) return 0;
+    const seq_len = std.unicode.utf8ByteSequenceLength(char) catch return 0;
+    if (buffer.len < seq_len) return 0;
+    const cp = std.unicode.utf8Decode(buffer[0..seq_len]) catch return 0;
+    return switch (cp) {
+        TOKEN_NON_BREAKING_SPACE,
+        TOKEN_LINE_SEPARATOR,
+        TOKEN_PARAGRAPH_SEPARATOR,
+        TOKEN_BOM,
+        0x1680, // Ogham Space Mark (Zs)
+        0x2000...0x200A, // En Quad .. Hair Space (Zs)
+        0x202F, // Narrow No-Break Space (Zs)
+        0x205F, // Medium Mathematical Space (Zs)
+        0x3000, // Ideographic Space (Zs)
+        => seq_len,
+        else => 0,
+    };
 }
 
 /// Returns true if the character is a plus or minus
@@ -1084,7 +1167,8 @@ fn expectWord(buffer: []const u8, word: []const u8) ParseError!usize {
 
 fn expectNothingNext(buffer: []const u8, comptime config: ParserConfig) ParseErrors!void {
     if (buffer.len == 0) return;
-    if (isInsignificantWhitespace(buffer[0], config)) return;
+    if (whitespaceLen(buffer, config) > 0) return;
+    if (config.parserType == ParserType.json5 and isComment(buffer)) return;
     switch (buffer[0]) {
         ',', ']', '}' => {},
         else => return error.ParseValueError,
@@ -1094,6 +1178,7 @@ fn expectNothingNext(buffer: []const u8, comptime config: ParserConfig) ParseErr
 /// Returns true if jsonString starts with an ECMA Script 5.1 identifier
 fn isStartOfEcmaScript51Identifier(buffer: []const u8) bool {
     if (buffer.len == 0) return false;
+    if (whitespaceLen(buffer, CONFIG_JSON5) > 0) return false;
     const char = buffer[0];
     // Allowable Identifier starting characters
     if (char == TOKEN_COLON) return false;
@@ -1112,6 +1197,8 @@ fn isEcmaScript51IdentifierUnicodeCharacter(char: u8) bool {
 
 /// Returns true if the character is an ECMA Script 5.1 identifier character
 fn isValidEcmaScript51IdentifierCharacter(buffer: []const u8) bool {
+    if (buffer.len == 0) return false;
+    if (whitespaceLen(buffer, CONFIG_JSON5) > 0) return false;
     const char = buffer[0];
     if (char == TOKEN_COLON) return false;
     return isStartOfEcmaScript51Identifier(buffer) or isUnicodeDigit(char) or char == TOKEN_ZERO_WIDTH_NON_JOINER or char == TOKEN_ZERO_WIDTH_JOINER;
@@ -2456,6 +2543,201 @@ test "Custom Json Insert - Object" {
     const writer = &file_writer.interface;
     try root.value.serialize(writer, .SPACES_2, 0);
     try writer.flush();
+}
+
+test "Duplicate object keys do not leak" {
+    const allocator = std.testing.allocator;
+
+    var root = try parse(allocator, "{\"a\": \"first\", \"a\": {\"nested\": [1, 2]}, \"a\": \"final\"}");
+    defer root.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), root.value.len());
+    try std.testing.expectEqualStrings("final", root.value.get("a").asString());
+}
+
+test "Value.set array bounds check" {
+    const allocator = std.testing.allocator;
+
+    var arr = try Value.newArray(allocator);
+    defer arr.deinit(allocator);
+
+    try std.testing.expectError(error.OutOfBounds, arr.set(allocator, 0, .{ .integer = 1 }));
+    try arr.append(allocator, .{ .string = try allocator.dupe(u8, "old") });
+    try std.testing.expectError(error.OutOfBounds, arr.set(allocator, 1, .{ .integer = 2 }));
+    try arr.set(allocator, 0, .{ .integer = 42 });
+    try std.testing.expectEqual(@as(i64, 42), arr.get(0).asInteger());
+}
+
+test "Truncated and whitespace-only inputs do not panic" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectError(error.ParseValueError, parse(allocator, "   \t\r\n  "));
+    try std.testing.expectError(error.ParseValueError, parseJson5(allocator, "   \t\r\n  "));
+    try std.testing.expectError(error.UnexpectedTokenError, expectUpTo("   ", CONFIG_RFC8259, '"'));
+
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "1e"));
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "1E"));
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "1e+"));
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "1e-"));
+}
+
+test "RFC8259.7 & JSON5: escaped forward slash" {
+    const allocator = std.testing.allocator;
+
+    {
+        var root = try parse(allocator, "\"https:\\/\\/example.com\\/a\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("https://example.com/a", root.value.asString());
+    }
+    {
+        var root = try parseJson5(allocator, "'https:\\/\\/example.com\\/a'");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("https://example.com/a", root.value.asString());
+    }
+}
+
+test "Value.serialize escapes object keys and does not double-indent integers" {
+    const allocator = std.testing.allocator;
+
+    var root = try parse(allocator, "{\"a\\\"b\\\\c\\nd\": 42, \"arr\": [1, 2]}");
+    defer root.deinit(allocator);
+
+    var out: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out);
+    try root.value.serialize(&writer, .SPACES_2, 0);
+    const serialized = writer.buffered();
+
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "a\"b\\c\nd": 42,
+        \\  "arr": [
+        \\    1,
+        \\    2
+        \\  ]
+        \\}
+    , serialized);
+
+    var roundtrip = try parse(allocator, serialized);
+    defer roundtrip.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), roundtrip.value.get("a\"b\\c\nd").asInteger());
+    try std.testing.expectEqual(@as(i64, 1), roundtrip.value.get("arr").get(0).asInteger());
+    try std.testing.expectEqual(@as(i64, 2), roundtrip.value.get("arr").get(1).asInteger());
+}
+
+test "Malformed arrays, objects, RFC8259 comments, and trailing tokens" {
+    const allocator = std.testing.allocator;
+
+    // Unterminated & missing/extra commas in arrays
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "[1, 2"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "[1 2]"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "[,1]"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "[1,,2]"));
+
+    // Trailing/leading/double commas in RFC8259 objects
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "{\"a\": 1,}"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "{,\"a\": 1}"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "{\"a\": 1,, \"b\": 2}"));
+
+    // Comments rejected in RFC8259 objects and arrays
+    try std.testing.expectError(error.ParseObjectError, parse(allocator, "{/* c */}"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "{\"a\": 1 /* c */}"));
+    try std.testing.expectError(error.ParseValueError, parse(allocator, "[// c\n1]"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "[1 /* c */]"));
+
+    // Trailing garbage rejected without leaking parsed root
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "123 garbage"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "{}{}"));
+    try std.testing.expectError(error.UnexpectedTokenError, parse(allocator, "\"a\" \"b\""));
+    try std.testing.expectError(error.UnexpectedTokenError, parseJson5(allocator, "{a: 1} trailing"));
+}
+
+test "JSON5 comment edge cases" {
+    const allocator = std.testing.allocator;
+
+    // Single-line and block comments at EOF
+    {
+        var root = try parseJson5(allocator, "{a: 1} // eof comment");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), root.value.get("a").asInteger());
+    }
+    {
+        var root = try parseJson5(allocator, "{a: 1} /* eof comment */");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), root.value.get("a").asInteger());
+    }
+    try std.testing.expectError(error.ParseValueError, parseJson5(allocator, "// comment only"));
+    try std.testing.expectError(error.ParseValueError, parseJson5(allocator, "/* comment only */"));
+
+    // Multiple consecutive comments and comments right after literals
+    {
+        var root = try parseJson5(allocator, "/* a */  // b\n  /* c */ {a: true/* d */, b: null// e\n, c: false/* f */} /* g */ // h");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(true, root.value.get("a").asBoolean());
+        try std.testing.expect(root.value.get("b") == .nil);
+        try std.testing.expectEqual(false, root.value.get("c").asBoolean());
+    }
+
+    // Unclosed block comments including /*/
+    try std.testing.expectError(error.ParseCommentError, parseJson5(allocator, "/*/ 1"));
+    try std.testing.expectError(error.ParseCommentError, parseJson5(allocator, "{a: 1} /*/"));
+    try std.testing.expectError(error.ParseCommentError, parseJson5(allocator, "/* unclosed"));
+
+    // Single-line comments terminated by CR, CRLF, U+2028, and U+2029
+    {
+        var root = try parseJson5(allocator, "// cr\r{// crlf\r\na: 1,// ls\u{2028}b: 2,// ps\u{2029}c: 3}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), root.value.get("a").asInteger());
+        try std.testing.expectEqual(@as(i64, 2), root.value.get("b").asInteger());
+        try std.testing.expectEqual(@as(i64, 3), root.value.get("c").asInteger());
+    }
+}
+
+test "Number leading zeros and hex rules" {
+    const allocator = std.testing.allocator;
+
+    // Leading zeros followed by digits rejected in both RFC8259 and JSON5
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "01"));
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "-01"));
+    try std.testing.expectError(error.ParseNumberError, parseJson5(allocator, "01"));
+    try std.testing.expectError(error.ParseNumberError, parseJson5(allocator, "+01"));
+
+    // Valid zero forms still work
+    {
+        var root = try parse(allocator, "[0, -0, 0.0, 0.000, 0e2]");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), root.value.get(0).asInteger());
+        try std.testing.expectEqual(@as(i64, 0), root.value.get(1).asInteger());
+        try std.testing.expectEqual(@as(f64, 0.0), root.value.get(2).asFloat());
+        try std.testing.expectEqual(@as(f64, 0.0), root.value.get(3).asFloat());
+        try std.testing.expectEqual(@as(f64, 0.0), root.value.get(4).asFloat());
+    }
+
+    // Hex literals rejected in RFC8259, both 0x and 0X accepted in JSON5
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "0x10"));
+    try std.testing.expectError(error.ParseNumberError, parse(allocator, "0X10"));
+    try std.testing.expectError(error.ParseNumberError, parseJson5(allocator, "0x"));
+    try std.testing.expectError(error.ParseNumberError, parseJson5(allocator, "0X"));
+    {
+        var root = try parseJson5(allocator, "[0x10, 0XFF, -0X10, +0xab]");
+        defer root.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0x10), root.value.get(0).asInteger());
+        try std.testing.expectEqual(@as(i64, 0xFF), root.value.get(1).asInteger());
+        try std.testing.expectEqual(@as(i64, -0x10), root.value.get(2).asInteger());
+        try std.testing.expectEqual(@as(i64, 0xab), root.value.get(3).asInteger());
+    }
+}
+
+test "JSON5 multi-byte UTF-8 whitespace" {
+    const allocator = std.testing.allocator;
+
+    const input = "\u{FEFF}{\u{00A0}a\u{2028}:\u{2029}[1,\u{3000}true\u{00A0}]\u{FEFF}}";
+    var root = try parseJson5(allocator, input);
+    defer root.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 1), root.value.get("a").get(0).asInteger());
+    try std.testing.expectEqual(true, root.value.get("a").get(1).asBoolean());
+
+    // Multi-byte whitespace is not valid in RFC8259
+    try std.testing.expectError(error.ParseValueError, parse(allocator, "\u{FEFF}{}"));
+    try std.testing.expectError(error.ParseValueError, parse(allocator, "\u{00A0}1"));
 }
 
 // Check whether tests are executed.
