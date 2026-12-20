@@ -666,6 +666,39 @@ fn findNextChar(buffer: []const u8, target: []const u8) usize {
     return buffer.len;
 }
 
+fn parseHex4(bytes: *const [4]u8) std.fmt.ParseIntError!u16 {
+    var result: u16 = 0;
+    inline for (bytes) |b| {
+        result = (result << 4) | try std.fmt.charToDigit(b, 16);
+    }
+    return result;
+}
+
+/// Decodes a `\uXXXX` escape (and an immediately following `\uYYYY` low surrogate
+/// when `XXXX` is a high surrogate) starting at the 4 hex digits after `\u`.
+/// Returns the number of bytes consumed from `buffer` and the decoded codepoint.
+fn decodeUnicodeEscape(buffer: []const u8) ParseErrors!struct { usize, u21 } {
+    if (buffer.len < 4) return error.ParseStringError;
+    const first = try parseHex4(buffer[0..4]);
+
+    if (std.unicode.utf16IsHighSurrogate(first)) {
+        if (buffer.len < 10 or buffer[4] != TOKEN_REVERSE_SOLIDUS or buffer[5] != 'u') {
+            return error.Utf8CannotEncodeSurrogateHalf;
+        }
+        const second = try parseHex4(buffer[6..10]);
+        const codepoint = std.unicode.utf16DecodeSurrogatePair(&.{ first, second }) catch {
+            return error.Utf8CannotEncodeSurrogateHalf;
+        };
+        return .{ 10, codepoint };
+    }
+
+    if (std.unicode.utf16IsLowSurrogate(first)) {
+        return error.Utf8CannotEncodeSurrogateHalf;
+    }
+
+    return .{ 4, first };
+}
+
 /// Parse a string from the provided slice
 /// Returns the index of the next character to read
 fn parseStringWithTerminal(allocator: Allocator, buffer: []const u8, comptime config: ParserConfig, terminal: u8) ParseErrors!struct { usize, Value } {
@@ -677,6 +710,7 @@ fn parseStringWithTerminal(allocator: Allocator, buffer: []const u8, comptime co
     var last_pos: usize = pos;
     while (pos < buffer.len) {
         pos += findNextChar(buffer[pos..], &[_]u8{ TOKEN_REVERSE_SOLIDUS, terminal });
+        if (pos >= buffer.len) return error.ParseStringError;
         const c = buffer[pos];
         if (c == terminal) {
             if (last_pos < pos) try characters.appendSlice(allocator, buffer[last_pos..pos]);
@@ -692,12 +726,11 @@ fn parseStringWithTerminal(allocator: Allocator, buffer: []const u8, comptime co
                 switch (nc) {
                     // Codepoint
                     'u' => {
-                        if (buffer.len < pos + 4) return error.ParseStringError;
-                        const intValue = try std.fmt.parseInt(u21, buffer[pos .. pos + 4], 16);
+                        const consumed, const codepoint = try decodeUnicodeEscape(buffer[pos..]);
                         var buf: [4]u8 = undefined;
-                        const len = try std.unicode.utf8Encode(intValue, &buf);
+                        const len = try std.unicode.utf8Encode(codepoint, &buf);
                         try characters.appendSlice(allocator, buf[0..len]);
-                        pos += 4;
+                        pos += consumed;
                     },
                     // Double backslash
                     // Control characters
@@ -895,11 +928,11 @@ fn parseEcmaScript51Identifier(allocator: Allocator, buffer: []const u8) ParseEr
                 if (buffer[pos + 1] != 'u') return error.ParseStringError;
                 pos += 2;
 
-                const intValue = try std.fmt.parseInt(u21, buffer[pos .. pos + 4], 16);
+                const consumed, const codepoint = try decodeUnicodeEscape(buffer[pos..]);
                 var buf: [4]u8 = undefined;
-                const len = try std.unicode.utf8Encode(intValue, &buf);
+                const len = try std.unicode.utf8Encode(codepoint, &buf);
                 try characters.appendSlice(allocator, buf[0..len]);
-                pos += 3;
+                pos += consumed - 1;
             },
             else => try characters.append(allocator, c),
         }
@@ -2196,6 +2229,134 @@ test "Escaped Strings" {
         try std.testing.expect(value == .string);
         try std.testing.expectEqualStrings(&[_]u8{ 8, 8, 8 }, value.asString());
     }
+}
+
+test "RFC8259.7: UTF-16 surrogate pairs" {
+    const allocator = std.testing.allocator;
+
+    // Lowercase & uppercase & mixed-case surrogate pairs
+    {
+        var root = try parse(allocator, "{\"emoji\":\"\\ud83e\\udd86\"}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🦆", root.value.get("emoji").asString());
+        try std.testing.expectEqualSlices(u8, &.{ 0xF0, 0x9F, 0xA6, 0x86 }, root.value.get("emoji").asString());
+    }
+    {
+        var root = try parse(allocator, "{\"emoji\":\"\\uD83D\\uDD0A\"}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🔊", root.value.get("emoji").asString());
+    }
+    {
+        var root = try parse(allocator, "\"\\uD83e\\udD86\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🦆", root.value.asString());
+    }
+
+    // Boundary surrogate pairs (U+10000 and U+10FFFF) and BMP neighbors (U+D7FF, U+E000)
+    {
+        var root = try parse(allocator, "\"\\uD800\\uDC00\\uDBFF\\uDFFF\\uD7FF\\uE000\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("\u{10000}\u{10FFFF}\u{D7FF}\u{E000}", root.value.asString());
+    }
+
+    // Adjacent surrogate pairs (flag emoji and ZWJ family sequence)
+    {
+        var root = try parse(allocator, "\"\\uD83C\\uDDFA\\uD83C\\uDDF8\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🇺🇸", root.value.asString());
+    }
+    {
+        var root = try parse(allocator, "\"\\uD83D\\uDC68\\u200D\\uD83D\\uDC69\\u200D\\uD83D\\uDC67\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("👨‍👩‍👧", root.value.asString());
+    }
+
+    // Escaped backslash before \u and escaped backslash + real surrogate pair
+    {
+        var root = try parse(allocator, "\"\\\\ud83e\\\\udd86\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("\\ud83e\\udd86", root.value.asString());
+    }
+    {
+        var root = try parse(allocator, "\"\\\\\\ud83e\\udd86\"");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("\\🦆", root.value.asString());
+    }
+
+    // Surrogate pair in object key and surrounding text
+    {
+        var root = try parse(allocator, "{\"\\ud83e\\udd86\":\"hi \\ud83e\\udd86!\"}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("hi 🦆!", root.value.get("🦆").asString());
+    }
+
+    // Sub-slice of a larger buffer (offset/count boundary)
+    {
+        const padded = "XXXX{\"emoji\":\"\\ud83e\\udd86\"}YYYY";
+        var root = try parse(allocator, padded[4 .. padded.len - 4]);
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🦆", root.value.get("emoji").asString());
+    }
+}
+
+test "JSON5: UTF-16 surrogate pairs" {
+    const allocator = std.testing.allocator;
+
+    // Double-quoted value
+    {
+        var root = try parseJson5(allocator, "{emoji: \"\\ud83e\\udd86\"}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🦆", root.value.get("emoji").asString());
+    }
+    // Single-quoted value & key
+    {
+        var root = try parseJson5(allocator, "{'\\uD83D\\uDD0A': '\\ud83e\\udd86'}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("🦆", root.value.get("🔊").asString());
+    }
+    // Unquoted identifier key with surrogate pair
+    {
+        var root = try parseJson5(allocator, "{\\ud83e\\udd86: 'duck'}");
+        defer root.deinit(allocator);
+        try std.testing.expectEqualStrings("duck", root.value.get("🦆").asString());
+    }
+}
+
+test "RFC8259.7 & JSON5: unpaired surrogates and malformed unicode escapes" {
+    const allocator = std.testing.allocator;
+
+    const unpaired_cases = [_][]const u8{
+        "\"\\ud83e\"",
+        "\"\\ud83eabc\"",
+        "\"\\ud83e\\u0041\"",
+        "\"\\ud83e\\ud83e\"",
+        "\"\\ud83e\\n\"",
+        "\"\\ud83e\\\\udd86\"",
+        "\"\\ud83e\\u12\"",
+        "\"\\udd86\"",
+        "\"\\udc00\"",
+        "\"\\udfff\"",
+        "\"\\udd86\\ud83e\"",
+    };
+
+    for (unpaired_cases) |input| {
+        try std.testing.expectError(error.Utf8CannotEncodeSurrogateHalf, parse(allocator, input));
+        try std.testing.expectError(error.Utf8CannotEncodeSurrogateHalf, parseJson5(allocator, input));
+    }
+
+    // High surrogate at slice boundary (trailing bytes after slice must not be read)
+    {
+        const full = "\"\\ud83e\"\\udd86";
+        try std.testing.expectError(error.Utf8CannotEncodeSurrogateHalf, parse(allocator, full[0..8]));
+    }
+
+    // Invalid hex digits in unicode escapes
+    try std.testing.expectError(error.InvalidCharacter, parse(allocator, "\"\\ud83e\\uZZZZ\""));
+    try std.testing.expectError(error.InvalidCharacter, parse(allocator, "\"\\u+041\""));
+    try std.testing.expectError(error.InvalidCharacter, parse(allocator, "\"\\u0_41\""));
+
+    // Unterminated string
+    try std.testing.expectError(error.ParseStringError, parse(allocator, "\"unterminated"));
 }
 
 test "Leading and Trailing Numbers" {
